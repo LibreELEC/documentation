@@ -6,6 +6,10 @@ WireGuard tunnels are managed by a ConnMan VPN plugin (connman-vpn.service) that
 
 ## Sample Config
 
+{% hint style="warning" %}
+ConnMan routes ALL traffic over the WireGuard VPN, regardless of the `AllowedIPs` setting, assuming the VPN is used for privacy only.  If you only want to route some subnets over the VPN (for example to connect to a friend's media server behind their firewall), you cannot use ConnMan - see [WireGuard Routing](#wireguard-routing) below for workarounds.
+{% endhint %}
+
 ConnMan uses its own configuration file format (see below) so you cannot import/use the files exported from WireGuard server tools and third-party VPN services - the format is different. Those files will contain everything you need, but you must manually transpose the information into the ConnMan format:
 
 ```
@@ -170,6 +174,8 @@ Check the WireGuard tunnel is active using "ifconfig" and "ping" and if all is g
 
 ## WireGuard Routing
 
+### Adjusting priority
+
 ConnMan configures wg0 to route all traffic over the WireGuard tunnel by default, no matter what `WireGuard.AllowedIPs` configuration is set. To route only specific networks via the tunnel the ConnMan service order (which influences routing order) must be changed.
 
 In the example below note the`sleep` and `connmanctl move-after` and `route add` commands used in the following tweaked systemd service file:
@@ -196,6 +202,68 @@ WantedBy=multi-user.target
 ```
 
 The following forum thread has tips and examples: [https://forum.libreelec.tv/thread/21906-wireguard-changes-the-default-route-although-not-configured/](https://forum.libreelec.tv/thread/21906-wireguard-changes-the-default-route-although-not-configured/)
+
+### Bypass ConnMan
+
+The above example works when the network configuration is fixed, but if it is fluid (for example connecting to different WiFi networks) then it fails.
+
+An alternative is to disregard ConnMan altogether and set up the WireGuard interface directly using a systemd service that runs at startup.  This allows routing only a limited set of subnets over the VPN, regardless of which network is currently connected.  It is used for example to connect to a friend's media server on their internal network, without routing all your normal Internet traffic through them as well.
+
+First, deactivate any existing WireGuard config, then create a custom systemd service to set up WireGuard directly.
+
+```
+# /storage/.config/system.d/vpn-example.service
+[Unit]
+Description=WireGuard VPN Service
+After=network-online.target nss-lookup.target connman-vpn.service time-sync.target
+Wants=network-online.target nss-lookup.target connman-vpn.service time-sync.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+
+# Create a network interface, don't abort if it already exists.
+ExecStart=-/usr/sbin/ip link add dev vpn-example type wireguard
+# Set my own IP and subnet, ignore if already set.
+ExecStart=-/usr/sbin/ip addr add 2.2.2.2/24 dev vpn-example
+# Load keys etc.
+ExecStart=/usr/bin/wg setconf vpn-example /storage/.config/wireguard/vpn-example.wgconf
+# Connect to the VPN server.
+ExecStart=/usr/sbin/ip link set vpn-example up
+# Route traffic destined for the server's subnet over the VPN, using my own VPN IP as the source.
+ExecStart=/usr/sbin/ip route add 1.1.1.1/16 dev vpn-example src 2.2.2.2
+
+ExecStop=/usr/sbin/ip link set vpn-example down
+
+[Install]
+WantedBy=multi-user.target
+```
+Here, replace `vpn-example` with the name of the network interface to use.  Commonly this is `wg0` but other names like `vpn-home` or `wg-work` are all fine and can be more descriptive, especially if you are connecting to multiple WireGuard servers.  No special actions are required to set this up, as the first command creates the network interface with this name if it doesn't already exist.
+
+Replace `2.2.2.2/24` with the IP address (and subnet mask) for the local machine.  This is the IP address that will be used to contact it remotely over the VPN, for example when connecting to it via SSH.
+
+Replace `1.1.1.1/16` with the subnet on the remote side of the network, behind the WireGuard server.  If you are remotely connecting to a file server for playing media, it should exist within this subnet.
+
+Next, create a WireGuard compatible config file as `/storage/.config/wireguard/vpn-example.wgconf`.  Here we are using the `.wgconf` extension so that ConnMan ignores it, as ConnMan reads anything in that directory with a `.config` extension.  The file can be exported from another WireGuard instance and should look something like this:
+
+```
+[Interface]
+ListenPort = 51820
+PrivateKey = <local machine's private key>
+
+[Peer]
+PublicKey = <server's public key>
+PresharedKey = <shared key common to server and client>
+AllowedIPs = 1.1.1.1/16
+Endpoint = 3.3.3.3:51820
+PersistentKeepalive = 120
+```
+
+Here, replace `1.1.1.1/16` with the remote subnet passed to the `ExecStart= ... ip route ...` command above.  This allows traffic for that server-side subnet to be sent over the VPN.
+
+Then, replace `3.3.3.3:51820` with the IP and port of the WireGuard server. At the time of writing (2026-12) hostnames are not supported yet.
+
+Test it with `systemctl restart vpn-example.service`, and once it's working, enable the service to run at boot in the usual way: `systemctl enable vpn-example.service`.  It is best not to enable it to run at boot until you have it working, so that if a failed configuration knocks the machine offline and you cannot SSH back in again, a simple reboot can restore network access.
 
 ## Thanks
 
